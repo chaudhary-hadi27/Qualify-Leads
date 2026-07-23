@@ -1,0 +1,8 @@
+# Root ignore rules
+node_modules/
+**/node_modules/
+**/.next/
+**/pnpm-lock.yaml
+.DS_Store
+.vscode/
+*.log

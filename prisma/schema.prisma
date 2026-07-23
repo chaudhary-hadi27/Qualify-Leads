@@ -1,0 +1,399 @@
+// ═════════════════════════════════════════════════════════════════════════
+// Real Estate AI Lead Qualification SaaS — Multi-Tenant Schema
+// Stack: Prisma ORM + Supabase (PostgreSQL)
+//
+// SECURITY (defense-in-depth): the tenantId filtering implied throughout this
+// schema is enforced at the application layer, not the database. Add Postgres
+// Row Level Security (RLS) policies directly in Supabase (SQL editor or a raw
+// migration — RLS policies aren't expressible in Prisma schema) on every
+// tenant-scoped table below, keyed on tenantId, as a second line of defense
+// in case an application-layer filter is ever missed.
+// ═════════════════════════════════════════════════════════════════════════
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  OWNER
+  ADMIN
+  AGENT
+}
+
+enum Currency {
+  AED
+  SAR
+}
+
+enum PropertyType {
+  APARTMENT
+  VILLA
+  TOWNHOUSE
+  PENTHOUSE
+  OFFICE
+  RETAIL
+  LAND
+  WAREHOUSE
+}
+
+// SALE = secondary-market resale, OFF_PLAN = pre-construction/developer sale,
+// RENTAL = lease. Split out because off-plan is its own large segment of the
+// Dubai market with different qualification questions (developer, handover
+// date, payment plan) than a secondary-market sale.
+enum TransactionType {
+  SALE
+  OFF_PLAN
+  RENTAL
+}
+
+enum LeadSource {
+  WHATSAPP
+  WEBSITE
+  PROPERTY_PORTAL
+  REFERRAL
+  WALK_IN
+  PHONE_CALL
+}
+
+enum ChatSessionStatus {
+  ACTIVE
+  QUALIFIED
+  DISQUALIFIED
+  ESCALATED
+  ABANDONED
+}
+
+enum MessageSender {
+  LEAD
+  AI
+  AGENT
+  SYSTEM
+}
+
+enum PlanTier {
+  STARTER
+  GROWTH
+  ELITE
+}
+
+enum PlanStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  PAUSED
+  CANCELED
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Models
+// ─────────────────────────────────────────────────────────────────────────
+
+// Multi-tenancy root. Soft-deletable: the application layer MUST filter
+// `deletedAt: null` by default on every query against this model.
+model Tenant {
+  id   String @id @default(uuid()) @db.Uuid
+  name String
+  // Used for subdomain-style routing and to disambiguate which tenant a login
+  // belongs to, since User.email is unique per-tenant rather than globally.
+  slug String @unique
+
+  // ISO 3166-1 alpha-2 country code. Plain string, not an enum, so onboarding
+  // a Saudi Arabia tenant later is just an insert of "SA" — zero migration.
+  country String @default("AE")
+
+  // Billing-driven access flag — false means access is suspended because the
+  // subscription lapsed/was canceled. Deliberately independent of deletedAt:
+  // isActive is a billing state, deletedAt means the tenant was deleted.
+  isActive Boolean @default(true)
+
+  // null = unlimited chat history retention. A number = auto-delete
+  // ChatMessages older than N days. Not enforced here — a future scheduled
+  // job (e.g. Supabase pg_cron) reads this value and performs the deletion;
+  // the schema only carries the setting, not the logic.
+  retentionDays Int?
+
+  // null = active. A timestamp = soft-deleted. The application layer MUST
+  // filter `deletedAt: null` by default on every query against this model.
+  deletedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users        User[]
+  leads        Lead[]
+  chatSessions ChatSession[]
+  chatMessages ChatMessage[]
+  subscription PaddleSubscription?
+  auditLogs    AuditLog[]
+
+  @@index([deletedAt])
+  @@map("tenants")
+}
+
+model User {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @db.Uuid
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  fullName String
+  // Normalize to lowercase at the application layer before writes/lookups —
+  // Postgres text comparison is case-sensitive, so this constraint alone
+  // won't catch "User@x.com" vs "user@x.com" as duplicates.
+  email String
+  // Custom auth: this schema stores its own credentials rather than deferring
+  // to Supabase Auth's separate `auth.users` table. If you'd rather use
+  // Supabase Auth instead, drop passwordHash, make id match auth.users.id (no
+  // @default — populate it from the authenticated user on signup), and treat
+  // this table as a profile row keyed 1:1 to that identity.
+  passwordHash String
+  phone        String?
+  role         UserRole @default(AGENT)
+  // Account-level enable/disable (e.g. an agent leaves the agency). Distinct
+  // from Tenant.isActive, which gates the whole agency's access on billing.
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  primaryLeads       Lead[]              @relation("PrimaryAgent")
+  leadCollaborations LeadCollaborator[]
+  sentChatMessages   ChatMessage[]
+  auditLogEntries    AuditLog[]
+
+  // Scoped to the tenant rather than global: the same person could
+  // conceivably work with two agencies (e.g. an external consultant), and
+  // this costs nothing to allow. Resolving *which* tenant a login belongs to
+  // (e.g. via Tenant.slug / subdomain) is an application-layer concern.
+  @@unique([tenantId, email])
+  @@index([tenantId])
+  @@map("users")
+}
+
+// Billing, tied 1:1 to a Tenant. Paddle treats a subscription as one evolving
+// record — status/plan changes update the same row via webhooks rather than
+// creating a new one — so a single record per tenant is enough; the history
+// of those changes belongs in AuditLog, not in extra PaddleSubscription rows.
+model PaddleSubscription {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @unique @db.Uuid
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  subscriptionId String @unique // Paddle's own subscription ID (external, not ours)
+  customerId     String // Paddle's own customer ID
+
+  planTier           PlanTier
+  planStatus         PlanStatus
+  currentPeriodStart DateTime?
+  currentPeriodEnd   DateTime?
+  cancelAtPeriodEnd  Boolean    @default(false)
+  trialEndsAt        DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([planStatus])
+  @@map("paddle_subscriptions")
+}
+
+// Soft-deletable: the application layer MUST filter `deletedAt: null` by
+// default on every query against this model.
+//
+// Lead qualification updates: Lead.isQualified and ChatSession.status must be
+// written together inside a single prisma.$transaction() — updating one
+// without the other leaves the lead's qualification flag and its
+// conversation's status inconsistent if the second write fails partway.
+//
+// Race conditions: two agents editing the same Lead concurrently resolve via
+// Prisma's default last-write-wins behavior — an accepted Phase 1 limitation.
+// If conflicting concurrent edits become a real problem, add a `version Int`
+// column and switch updates to an optimistic-locking check
+// (`where: { id, version }`, incrementing version on every write).
+model Lead {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @db.Uuid
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // Primary owner, required. onDelete: Restrict — a User who still owns a
+  // Lead cannot be deleted outright; the app must reassign the lead (or run a
+  // dedicated "unassign + flag for reassignment" flow) first.
+  assignedAgentId String @db.Uuid
+  assignedAgent   User   @relation("PrimaryAgent", fields: [assignedAgentId], references: [id], onDelete: Restrict)
+
+  // View/collaborate access beyond the primary owner. Deliberately uncapped
+  // at the schema level — Starter/Growth/Elite collaborator limits are
+  // enforced in application logic at write time, so tightening or loosening
+  // tier limits later needs no migration.
+  collaborators LeadCollaborator[]
+
+  prospectName String
+  // Store in E.164 format (e.g. "+9715XXXXXXXX") at the application layer.
+  prospectPhone String
+  prospectEmail String?
+
+  source          LeadSource
+  propertyType    PropertyType?
+  transactionType TransactionType?
+  preferredAreas  String[]          @default([])
+  bedrooms        Int?
+  budgetMin       Decimal?          @db.Decimal(14, 2)
+  budgetMax       Decimal?          @db.Decimal(14, 2)
+  budgetCurrency  Currency          @default(AED)
+
+  isQualified Boolean @default(false)
+  // 0–100 AI-generated qualification score; null until first scored.
+  qualificationScore Int?
+
+  notes String? @db.Text
+
+  deletedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  chatSessions ChatSession[]
+
+  @@unique([tenantId, prospectPhone])
+  @@index([tenantId])
+  @@index([prospectPhone])
+  @@index([isQualified])
+  @@index([qualificationScore])
+  @@index([tenantId, isQualified])
+  @@index([deletedAt])
+  @@map("leads")
+}
+
+// Pure join table for Lead <-> User collaborator access. No tenantId of its
+// own by design: isolation is inherited transitively through `lead`, which is
+// itself tenant-scoped and indexed — a redundant tenantId here would be
+// denormalization with no query on this table that actually needs it.
+model LeadCollaborator {
+  leadId String @db.Uuid
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  userId String @db.Uuid
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  addedAt DateTime @default(now())
+
+  @@id([leadId, userId])
+  @@index([userId])
+  @@map("lead_collaborators")
+}
+
+model ChatSession {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @db.Uuid
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  leadId String @db.Uuid
+  lead   Lead   @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  sessionToken String            @unique
+  status       ChatSessionStatus @default(ACTIVE)
+  startedAt    DateTime          @default(now())
+  endedAt      DateTime?
+  lastActive   DateTime          @default(now())
+
+  messages ChatMessage[]
+
+  @@index([tenantId])
+  @@index([leadId])
+  @@index([lastActive])
+  @@map("chat_sessions")
+}
+
+// Webhook retries: whatsappMsgId's unique constraint is the LAST line of
+// defense against duplicate message processing — belt-and-suspenders on top
+// of the IdempotencyRecord check, for the case that check is ever raced past
+// or skipped.
+model ChatMessage {
+  id String @id @default(uuid()) @db.Uuid
+
+  // Denormalized from ChatSession.tenantId. This is by far the
+  // highest-volume table in the schema, so giving it its own tenantId lets
+  // Supabase RLS policies and the retentionDays cleanup job filter/delete
+  // directly on this table without a join back through ChatSession — this
+  // matters once a tenant has millions of message rows.
+  tenantId String @db.Uuid
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  sessionId String      @db.Uuid
+  session   ChatSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  sender  MessageSender
+  content String        @db.Text
+
+  // Globally unique; nullable for non-WhatsApp-originated messages (AI/system
+  // notes, agent-typed messages sent from the in-app console).
+  whatsappMsgId String? @unique
+
+  // Set only when sender = AGENT; identifies which human sent it.
+  agentId String? @db.Uuid
+  agent   User?   @relation(fields: [agentId], references: [id], onDelete: SetNull)
+
+  timestamp DateTime @default(now())
+
+  @@index([sessionId])
+  @@index([timestamp])
+  @@index([tenantId])
+  @@map("chat_messages")
+}
+
+// Captures only three event categories — Lead status changes, billing/
+// subscription changes, and User role changes. NOT a full field-level or
+// login audit trail.
+model AuditLog {
+  id       String @id @default(uuid()) @db.Uuid
+  tenantId String @db.Uuid
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // Nullable: system-generated events (e.g. an automated Paddle-webhook-driven
+  // downgrade) have no human actor. onDelete: SetNull — deleting a User must
+  // never delete the historical log entries they authored, only detach them.
+  actorUserId String? @db.Uuid
+  actorUser   User?   @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  // entityType + entityId are an intentionally unenforced, polymorphic
+  // pointer at a Lead, PaddleSubscription, or User row. Prisma has no native
+  // polymorphic relation type, and three separate nullable one-off relations
+  // would add more schema noise than value for a generic log. The
+  // application resolves entityId based on entityType; referential integrity
+  // for this pointer is NOT guaranteed by the database.
+  entityType String // "Lead" | "Subscription" | "User"
+  entityId   String @db.Uuid
+
+  // Plain string, not an enum: the spec's own "e.g." on the examples below
+  // signals this list will grow, and a Postgres enum needs a migration for
+  // every new event type. Validate the allowed values in the application
+  // layer instead.
+  action        String // e.g. "QUALIFIED" | "REASSIGNED" | "PLAN_UPGRADED" | "ROLE_CHANGED"
+  previousValue Json?
+  newValue      Json?
+
+  createdAt DateTime @default(now())
+
+  @@index([tenantId])
+  @@index([entityType])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// Temporary/ephemeral data for webhook duplicate-prevention (WhatsApp +
+// Paddle). Needs a nightly cleanup job (e.g. Supabase pg_cron) to delete rows
+// where processedAt is older than 7 days — not enforced by the schema
+// itself, since Postgres/Prisma has no built-in TTL mechanism.
+model IdempotencyRecord {
+  id          String   @id @default(uuid()) @db.Uuid
+  key         String   @unique
+  source      String // "whatsapp" | "paddle"
+  processedAt DateTime @default(now())
+
+  @@map("idempotency_records")
+}
